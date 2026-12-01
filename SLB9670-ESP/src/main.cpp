@@ -1,282 +1,377 @@
-// Phase 2: SPI bring-up for Infineon SLB9670 (TPM 2.0) on ESP32-DevKitC V4.
+// Phase 3: TPM initialisation and random number retrieval on ESP32-DevKitC V4 + SLB9670.
 //
-// - Hardware reset via RST# (GPIO 4), then 100 ms settle time
-// - Read TPM_DID_VID_0 (0xD40F00) and check VID 0x15D1 / DID 0x001B
-// - Exercise the TPM SPI wait-state handling at 1 MHz and 4 MHz (SPI mode 0)
+//   1. RST# hardware reset, DID_VID sanity check
+//   2. Acquire locality 0 (TPM_ACCESS_0)
+//   3. TPM2_Startup(TPM_SU_CLEAR)
+//   4. TPM2_GetRandom (single call trace, looped 256-byte read, throughput)
+//   The SPI wait-state statistics are printed per step to verify the wait-state path.
 //
 // Serial commands (115200 bps):
-//   'r' = reset TPM and rerun all tests
-//   'd' = MISO pull-up / pull-down test (is the TPM driving MISO at all?)
-//   'w' = wiring test: drive CS#/SCLK/MOSI/RST# high one at a time for a multimeter
+//   'r' = reset the TPM and run phase 3 (also runs at boot)
+//   'g' = TPM2_GetRandom 32 bytes and print them
+//   'c' = cycle the SPI clock (1 / 4 / 10 / 20 MHz); send 'r' afterwards
+//   'x' = RST# effectiveness test (does the RST# pulse really reset the TPM?)
+//   'i' = show the result of the boot-time TPM2_Startup
+//   'h' = hold RST# low / release it (to trace the signal with a multimeter)
+//   '2' = phase 2 test, 'd' = MISO pull test, 'w' = wiring test (these reset the TPM)
 #include <Arduino.h>
 #include <SPI.h>
 #include <driver/gpio.h>
 
+#include "board_config.h"
+#include "phase2_diag.h"
+#include "serial_util.h"
+#include "tpm2.h"
+#include "tpm_tis.h"
 #include "tpm_tis_spi.h"
 
 namespace {
 
-// Wiring (see README section 3)
-constexpr int8_t kPinSck  = 18;
-constexpr int8_t kPinMiso = 19;
-constexpr int8_t kPinMosi = 23;
-constexpr int8_t kPinCs   = 5;
-constexpr int8_t kPinRst  = 4;
+constexpr uint32_t kClocks[] = {1000000, 4000000, 10000000, 20000000};
+constexpr size_t kNumClocks = sizeof(kClocks) / sizeof(kClocks[0]);
+size_t clockIndex = 1;  // 4 MHz: verified in phase 2
 
-constexpr uint32_t kTestClocks[] = {1000000, 4000000};
-constexpr int kIterationsPerClock = 200;
+constexpr size_t kLoopTestBytes = 256;
+constexpr size_t kThroughputBytes = 4096;
 
 SPIClass vspi(VSPI);
-tpm::TisSpi tpmSpi(vspi, kPinSck, kPinMiso, kPinMosi, kPinCs, kPinRst);
+tpm::TisSpi tpmSpi(vspi, board::kPinSck, board::kPinMiso, board::kPinMosi, board::kPinCs,
+                   board::kPinRst);
+tpm::Tis tis(tpmSpi);
+tpm2::Tpm2 tpm2dev(tis);
 
-void printHex(const uint8_t* data, size_t len) {
-  for (size_t i = 0; i < len; ++i) Serial.printf("%02X ", data[i]);
+bool tpmStarted = false;    // TPM2_Startup done since the last reset
+tpm::WaitStateStats runStats;  // accumulated over one phase 3 run
+bool resetWarning = false;     // Startup said "already started" right after RST#
+
+// The first TPM2_Startup after power-on is the only one that can return SUCCESS
+// while RST# is not wired to the chip, and it happens before a monitor attaches.
+// Keep it so that 'i' can show it later.
+struct BootStartupRecord {
+  bool valid = false;
+  tpm2::Result result;
+  uint8_t rsp[tpm::Tis::kResponseHeaderSize] = {0};
+  size_t rspLen = 0;
+  uint32_t atMs = 0;
+} bootStartup;
+
+void accumulate(tpm::WaitStateStats& total, const tpm::WaitStateStats& s) {
+  total.transfers += s.transfers;
+  total.withWait += s.withWait;
+  total.totalWaitBytes += s.totalWaitBytes;
+  total.timeouts += s.timeouts;
+  if (s.maxWait > total.maxWait) total.maxWait = s.maxWait;
 }
 
-void printHints(const uint8_t* headerMiso, const uint8_t* data, tpm::Status st) {
-  bool misoAllHigh = true, misoAllLow = true;
-  for (int i = 0; i < 4; ++i) {
-    misoAllHigh &= headerMiso[i] == 0xFF;
-    misoAllLow &= headerMiso[i] == 0x00;
-  }
-  Serial.println("  Hints:");
-  if (st == tpm::Status::WaitStateTimeout && misoAllLow) {
-    Serial.println("   - MISO stays low: check MISO (GPIO19) wiring, TPM power (green LED),");
-    Serial.println("     and that RST# (GPIO4) is released high.");
-  } else if (st == tpm::Status::Ok && misoAllHigh && data[0] == 0xFF && data[1] == 0xFF) {
-    Serial.println("   - MISO stays high: the TPM is not driving the bus. Check CS# (GPIO5),");
-    Serial.println("     SCLK (GPIO18), MOSI (GPIO23), GND and VDD wiring.");
+void printWaitStats(const tpm::WaitStateStats& w, const char* indent) {
+  Serial.printf("%s[wait-state] frames=%lu withWait=%lu waitBytes=%lu max=%u timeouts=%lu\n",
+                indent, static_cast<unsigned long>(w.transfers),
+                static_cast<unsigned long>(w.withWait), static_cast<unsigned long>(w.totalWaitBytes),
+                w.maxWait, static_cast<unsigned long>(w.timeouts));
+}
+
+// Prints and accumulates the wait-state statistics of the step that just ended.
+void endStep() {
+  printWaitStats(tpmSpi.waitStats(), "  ");
+  accumulate(runStats, tpmSpi.waitStats());
+  tpmSpi.resetWaitStats();
+}
+
+void printResult(const char* what, const tpm2::Result& r) {
+  if (what[0] != '\0') Serial.printf("  %s: ", what);
+  if (r.status != tpm::Status::Ok) {
+    Serial.printf("transport error %s\n", tpm::statusToString(r.status));
   } else {
-    Serial.println("   - Unexpected data: check for swapped MOSI/MISO, loose jumpers or");
-    Serial.println("     long wires; try the 1 MHz result first.");
+    Serial.printf("rc=0x%03lX %s\n", static_cast<unsigned long>(r.rc), tpm2::rcToString(r.rc));
   }
 }
 
-// Single, fully traced DID_VID read. Returns true when VID/DID match.
-bool tracedDidVidRead() {
-  uint8_t data[4] = {0};
-  const tpm::Status st = tpmSpi.readRegister(tpm::kRegDidVid0, data, sizeof(data));
-
-  Serial.printf("[trace] read TPM_DID_VID_0 @ %lu Hz\n", static_cast<unsigned long>(tpmSpi.clock()));
-  Serial.println("  MOSI header : 83 D4 0F 00");
-  Serial.print("  MISO header : ");
-  printHex(tpmSpi.lastHeaderMiso(), 4);
-  Serial.printf(" (bit0 of last byte = %u)\n", tpmSpi.lastHeaderMiso()[3] & 0x01);
-  Serial.printf("  wait states : %u\n", tpmSpi.lastWaitStates());
-  Serial.printf("  status      : %s\n", tpm::statusToString(st));
-
-  if (st != tpm::Status::Ok) {
-    printHints(tpmSpi.lastHeaderMiso(), data, st);
-    return false;
-  }
-
-  Serial.print("  data (LE)   : ");
-  printHex(data, sizeof(data));
+void printLastExchange() {
+  Serial.print("  cmd : ");
+  printHex(tpm2dev.lastCommand(), tpm2dev.lastCommandLen());
   Serial.println();
-
-  const uint16_t vid = data[0] | (data[1] << 8);
-  const uint16_t did = data[2] | (data[3] << 8);
-  const bool ok = vid == tpm::kVidInfineon && did == tpm::kDidSlb9670;
-  Serial.printf("  VID = 0x%04X (expect 0x%04X), DID = 0x%04X (expect 0x%04X) -> %s\n", vid,
-                tpm::kVidInfineon, did, tpm::kDidSlb9670, ok ? "MATCH" : "MISMATCH");
-  if (!ok) printHints(tpmSpi.lastHeaderMiso(), data, st);
-  return ok;
+  Serial.print("  rsp : ");
+  printHex(tpm2dev.lastResponse(), tpm2dev.lastResponseLen());
+  Serial.println();
 }
 
-void printInfoRegisters() {
-  uint8_t rid = 0, access = 0;
-  tpm::Status st = tpmSpi.readRegister(tpm::kRegRid0, &rid, 1);
-  Serial.printf("[info] TPM_RID_0    = 0x%02X (%s, wait states %u)\n", rid,
-                tpm::statusToString(st), tpmSpi.lastWaitStates());
-
-  st = tpmSpi.readRegister(tpm::kRegAccess0, &access, 1);
-  Serial.printf("[info] TPM_ACCESS_0 = 0x%02X (%s, wait states %u)\n", access,
-                tpm::statusToString(st), tpmSpi.lastWaitStates());
-  Serial.printf("       tpmRegValidSts=%u activeLocality=%u beenSeized=%u pendingRequest=%u "
-                "requestUse=%u tpmEstablishment=%u\n",
-                (access >> 7) & 1, (access >> 5) & 1, (access >> 4) & 1, (access >> 2) & 1,
-                (access >> 1) & 1, access & 1);
+void printStsAndAccess() {
+  uint8_t s = 0, acc = 0;
+  uint16_t burst = 0;
+  tis.readSts(&s, &burst);
+  tis.readAccess(&acc);
+  Serial.printf("  TPM_ACCESS_0=0x%02X TPM_STS_0=0x%02X (burstCount=%u)\n", acc, s, burst);
 }
 
-// Repeated DID_VID reads at one clock. Returns true when every read matched.
-bool stressDidVid(uint32_t clockHz, int iterations) {
-  tpmSpi.setClock(clockHz);
+bool allBytesEqual(const uint8_t* p, size_t n) {
+  for (size_t i = 1; i < n; ++i) {
+    if (p[i] != p[0]) return false;
+  }
+  return true;
+}
 
-  uint32_t waitHistogram[tpm::TisSpi::kMaxWaitStates + 1] = {0};
-  int ok = 0, mismatch = 0, timeout = 0;
-  uint8_t firstBad[4] = {0};
-  bool haveBad = false;
-
-  const uint32_t startUs = micros();
-  for (int i = 0; i < iterations; ++i) {
-    uint8_t data[4] = {0};
-    const tpm::Status st = tpmSpi.readRegister(tpm::kRegDidVid0, data, sizeof(data));
-    if (st == tpm::Status::WaitStateTimeout) {
-      ++timeout;
-      continue;
-    }
-    ++waitHistogram[tpmSpi.lastWaitStates()];
-    const uint16_t vid = data[0] | (data[1] << 8);
-    const uint16_t did = data[2] | (data[3] << 8);
-    if (vid == tpm::kVidInfineon && did == tpm::kDidSlb9670) {
-      ++ok;
-    } else {
-      ++mismatch;
-      if (!haveBad) {
-        memcpy(firstBad, data, sizeof(firstBad));
-        haveBad = true;
-      }
+size_t distinctByteValues(const uint8_t* p, size_t n) {
+  bool seen[256] = {false};
+  size_t count = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (!seen[p[i]]) {
+      seen[p[i]] = true;
+      ++count;
     }
   }
-  const uint32_t elapsedUs = micros() - startUs;
+  return count;
+}
 
-  const bool pass = ok == iterations;
-  Serial.printf("[stress] %lu Hz x %d: ok=%d mismatch=%d timeout=%d (%.1f us/read) -> %s\n",
-                static_cast<unsigned long>(clockHz), iterations, ok, mismatch, timeout,
-                static_cast<float>(elapsedUs) / iterations, pass ? "PASS" : "FAIL");
-  Serial.print("         wait-state histogram:");
-  for (size_t n = 0; n <= tpm::TisSpi::kMaxWaitStates; ++n) {
-    if (waitHistogram[n]) Serial.printf(" [%u]=%lu", n, static_cast<unsigned long>(waitHistogram[n]));
+bool finishPhase3(bool pass) {
+  Serial.println("[summary]");
+  printWaitStats(runStats, "  ");
+  if (runStats.withWait > 0) {
+    Serial.printf("  wait-state release path exercised in %lu frame(s) (max %u bytes)\n",
+                  static_cast<unsigned long>(runStats.withWait), runStats.maxWait);
+  } else {
+    Serial.println("  wait-state release path NOT exercised: the TPM inserted no wait states");
+    Serial.println("  at this clock (try 'c' to raise the clock, then 'r').");
   }
-  Serial.println();
-  if (haveBad) {
-    Serial.print("         first mismatching data: ");
-    printHex(firstBad, sizeof(firstBad));
-    Serial.println();
+  if (resetWarning) {
+    Serial.println("  WARNING: TPM2_Startup returned TPM_RC_INITIALIZE right after the RST# pulse,");
+    Serial.println("  so the TPM was probably NOT reset. Run 'x' (RST# effectiveness test).");
   }
+  Serial.printf("=== Phase 3 result: %s%s ===\n", pass ? "PASS" : "FAIL",
+                pass && resetWarning ? " (with RST# warning)" : "");
+  Serial.println("(send 'r' = rerun, 'g' = 32 random bytes, 'c' = change clock, "
+                 "'x' = RST# test, '2' / 'd' / 'w' = phase 2 diagnostics)");
   return pass;
 }
 
-void runPhase2() {
+bool runPhase3() {
+  tpmStarted = false;
+  resetWarning = false;
+  runStats = tpm::WaitStateStats();
+  tpmSpi.setClock(kClocks[clockIndex]);
+
   Serial.println();
-  Serial.println("=== Phase 2: SLB9670 SPI bring-up ===");
-  Serial.printf("Pins: SCK=%d MISO=%d MOSI=%d CS#=%d RST#=%d, SPI mode 0\n", kPinSck, kPinMiso,
-                kPinMosi, kPinCs, kPinRst);
+  Serial.printf("=== Phase 3: TPM init + GetRandom @ %lu Hz ===\n",
+                static_cast<unsigned long>(tpmSpi.clock()));
 
-  tpmSpi.setClock(kTestClocks[0]);
-  Serial.println("[reset] RST# low 10 ms, then high + 100 ms settle");
+  // 0. Reset + DID_VID
+  Serial.println("[0] RST# reset + DID_VID check");
   tpmSpi.hardwareReset(10, 100);
+  tpmSpi.resetWaitStats();
+  if (!phase2::tracedDidVidRead(tpmSpi)) return finishPhase3(false);
+  endStep();
 
-  bool allPass = tracedDidVidRead();
-  printInfoRegisters();
+  // 1. Locality 0
+  Serial.println("[1] Request locality 0");
+  tpm::Status st = tis.requestLocality0();
+  Serial.printf("  requestLocality0: %s\n", tpm::statusToString(st));
+  printStsAndAccess();
+  endStep();
+  if (st != tpm::Status::Ok) return finishPhase3(false);
 
-  for (uint32_t hz : kTestClocks) {
-    allPass &= stressDidVid(hz, kIterationsPerClock);
+  // 2. TPM2_Startup(TPM_SU_CLEAR)
+  Serial.println("[2] TPM2_Startup(TPM_SU_CLEAR)");
+  tpm2::Result r = tpm2dev.startup(tpm2::kSuClear);
+  if (!bootStartup.valid) {
+    bootStartup.valid = true;
+    bootStartup.result = r;
+    bootStartup.rspLen = min(tpm2dev.lastResponseLen(), sizeof(bootStartup.rsp));
+    memcpy(bootStartup.rsp, tpm2dev.lastResponse(), bootStartup.rspLen);
+    bootStartup.atMs = millis();
   }
-  tpmSpi.setClock(kTestClocks[0]);
+  printLastExchange();
+  printResult("Startup", r);
+  Serial.printf("  execution time: %lu ms\n", static_cast<unsigned long>(tis.lastExecMs()));
+  endStep();
+  if (r.status == tpm::Status::Ok && r.rc == tpm2::kRcInitialize) {
+    Serial.println("  -> already started although RST# was just pulsed; continuing (see summary)");
+    resetWarning = true;
+  } else if (!r.ok()) {
+    return finishPhase3(false);
+  }
+  tpmStarted = true;
 
-  Serial.printf("=== Phase 2 result: %s ===\n", allPass ? "PASS" : "FAIL");
-  Serial.println("(send 'r' = rerun, 'd' = MISO pull test, 'w' = wiring test)");
+  // 3. Single GetRandom, fully traced
+  Serial.println("[3] TPM2_GetRandom(32) single call");
+  uint8_t first[32] = {0};
+  uint16_t got = 0;
+  r = tpm2dev.getRandomOnce(first, sizeof(first), &got);
+  printLastExchange();
+  printResult("GetRandom", r);
+  endStep();
+  if (!r.ok()) return finishPhase3(false);
+  Serial.printf("  returned %u bytes:\n", got);
+  hexDump(first, got, "    ");
+
+  // 4. Looped GetRandom
+  Serial.printf("[4] GetRandom loop: %u bytes\n", static_cast<unsigned>(kLoopTestBytes));
+  uint8_t buf[kLoopTestBytes] = {0};
+  uint32_t calls = 0;
+  r = tpm2dev.getRandom(buf, sizeof(buf), &calls);
+  printResult("GetRandom loop", r);
+  endStep();
+  if (!r.ok()) return finishPhase3(false);
+  Serial.printf("  %lu calls, max %u bytes per call\n", static_cast<unsigned long>(calls),
+                tpm2dev.maxRandomSeen());
+  hexDump(buf, sizeof(buf), "    ");
+
+  // 5. Sanity checks (proper statistics are phase 5)
+  Serial.println("[5] Sanity checks");
+  const bool notStuck = !allBytesEqual(buf, sizeof(buf));
+  const bool differs = got > 0 && memcmp(first, buf, got) != 0;
+  const size_t distinct = distinctByteValues(buf, sizeof(buf));
+  const bool distinctOk = distinct >= 100;  // ~162 expected for 256 random bytes
+  Serial.printf("  not stuck at one value       : %s\n", notStuck ? "OK" : "NG");
+  Serial.printf("  differs from [3] output      : %s\n", differs ? "OK" : "NG");
+  Serial.printf("  distinct byte values in 256  : %u (expect ~162) %s\n",
+                static_cast<unsigned>(distinct), distinctOk ? "OK" : "NG");
+  if (!(notStuck && differs && distinctOk)) return finishPhase3(false);
+
+  // 6. Throughput
+  Serial.printf("[6] Throughput: %u bytes\n", static_cast<unsigned>(kThroughputBytes));
+  const uint32_t startUs = micros();
+  for (size_t done = 0; done < kThroughputBytes; done += sizeof(buf)) {
+    r = tpm2dev.getRandom(buf, sizeof(buf), nullptr);
+    if (!r.ok()) break;
+  }
+  const uint32_t elapsedUs = micros() - startUs;
+  printResult("GetRandom bulk", r);
+  endStep();
+  if (!r.ok()) return finishPhase3(false);
+  Serial.printf("  %lu us -> %.0f bytes/s\n", static_cast<unsigned long>(elapsedUs),
+                kThroughputBytes * 1e6 / elapsedUs);
+
+  return finishPhase3(true);
 }
 
-// --- Diagnostics -----------------------------------------------------------
-
-enum class MisoPull { None, Up, Down };
-
-// Changes only the pad pull resistor; the pin stays routed to the SPI peripheral
-// (Arduino pinMode() would detach it).
-void setMisoPull(MisoPull pull) {
-  const gpio_num_t pin = static_cast<gpio_num_t>(kPinMiso);
-  switch (pull) {
-    case MisoPull::None: gpio_set_pull_mode(pin, GPIO_FLOATING); break;
-    case MisoPull::Up:   gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY); break;
-    case MisoPull::Down: gpio_set_pull_mode(pin, GPIO_PULLDOWN_ONLY); break;
+void getRandomOnDemand() {
+  if (!tpmStarted) {
+    Serial.println("TPM not started since the last reset: send 'r' first.");
+    return;
   }
+  uint8_t out[32] = {0};
+  uint16_t got = 0;
+  tpmSpi.resetWaitStats();
+  const tpm2::Result r = tpm2dev.getRandomOnce(out, sizeof(out), &got);
+  printResult("GetRandom", r);
+  if (r.ok()) hexDump(out, got, "    ");
+  printWaitStats(tpmSpi.waitStats(), "  ");
 }
 
-struct PullResult {
-  int match = 0, allFF = 0, timeout = 0, other = 0;
-};
-
-PullResult readDidVidWithPull(MisoPull pull, int iterations) {
-  setMisoPull(pull);
-  delay(5);
-  PullResult r;
-  for (int i = 0; i < iterations; ++i) {
-    uint8_t d[4] = {0};
-    const tpm::Status st = tpmSpi.readRegister(tpm::kRegDidVid0, d, sizeof(d));
-    const uint16_t vid = d[0] | (d[1] << 8);
-    const uint16_t did = d[2] | (d[3] << 8);
-    if (st == tpm::Status::WaitStateTimeout) ++r.timeout;
-    else if (vid == tpm::kVidInfineon && did == tpm::kDidSlb9670) ++r.match;
-    else if (d[0] == 0xFF && d[1] == 0xFF && d[2] == 0xFF && d[3] == 0xFF) ++r.allFF;
-    else ++r.other;
-  }
-  return r;
-}
-
-// If the TPM drives MISO, the internal pull resistor (~45 kOhm) has no effect.
-// If MISO is floating, a pull-up gives all-0xFF and a pull-down gives timeouts.
-void runMisoPullTest() {
-  constexpr int kIterations = 50;
+// Two independent indicators that a TPM reset happened:
+//   - TPM_ACCESS_0.activeLocality returns to 0 (locality is dropped by _TPM_Init)
+//   - TPM2_Startup succeeds again (it returns TPM_RC_INITIALIZE if already started)
+void runResetTest() {
+  constexpr uint8_t kActive = tpm::access::kActiveLocality;
+  tpmSpi.setClock(kClocks[clockIndex]);
   Serial.println();
-  Serial.println("=== MISO pull test (1 MHz) ===");
-  tpmSpi.setClock(1000000);
-  tpmSpi.hardwareReset(10, 100);
+  Serial.println("=== RST# effectiveness test ===");
 
-  const PullResult up = readDidVidWithPull(MisoPull::Up, kIterations);
-  const PullResult down = readDidVidWithPull(MisoPull::Down, kIterations);
-  setMisoPull(MisoPull::None);
+  // Bring the TPM into a known "started, locality held" state.
+  tpm::Status st = tis.requestLocality0();
+  tpm2::Result r = tpm2dev.startup(tpm2::kSuClear);
+  Serial.printf("[1] locality 0: %s, Startup: ", tpm::statusToString(st));
+  printResult("", r);
+  r = tpm2dev.startup(tpm2::kSuClear);
+  Serial.print("[2] Startup again (no reset, expect TPM_RC_INITIALIZE): ");
+  printResult("", r);
+  const bool secondIsInit = r.status == tpm::Status::Ok && r.rc == tpm2::kRcInitialize;
+  if (st != tpm::Status::Ok || !secondIsInit) {
+    Serial.println("  precondition failed (TPM not answering as expected); aborting.");
+    return;
+  }
 
-  Serial.printf("  pull-up  : match=%d allFF=%d timeout=%d other=%d\n", up.match, up.allFF,
-                up.timeout, up.other);
-  Serial.printf("  pull-down: match=%d allFF=%d timeout=%d other=%d\n", down.match, down.allFF,
-                down.timeout, down.other);
+  uint8_t acc = 0;
+  tis.readAccess(&acc);
+  Serial.printf("[3] before RST#: TPM_ACCESS_0=0x%02X (activeLocality=%u)\n", acc,
+                (acc & kActive) ? 1 : 0);
 
-  Serial.print("  verdict  : ");
-  if (up.match == kIterations && down.match == kIterations) {
-    Serial.println("TPM drives MISO and answers correctly.");
-  } else if (up.allFF >= kIterations * 9 / 10 && down.timeout >= kIterations * 9 / 10) {
-    Serial.println("MISO follows the pull resistor -> the TPM is NOT driving MISO.");
-    Serial.println("             Suspect: MISO/MOSI swapped or wrong hole, CS#/SCLK not reaching");
-    Serial.println("             the TPM, RST# held low, or TPM not powered. Run 'w' next.");
+  // While RST# is held low the TPM must not answer. If DID_VID still reads back
+  // correctly, the RST# signal is not reaching the chip.
+  Serial.println("[4] RST# held low: read DID_VID (a TPM in reset must NOT answer)");
+  // Enable the input buffer too so the pad level can be read back while driving.
+  gpio_set_direction(static_cast<gpio_num_t>(board::kPinRst), GPIO_MODE_INPUT_OUTPUT);
+  tpmSpi.setResetAsserted(true);
+  delay(10);
+  const int padLow = gpio_get_level(static_cast<gpio_num_t>(board::kPinRst));
+  uint8_t d[4] = {0};
+  const tpm::Status dst = tpmSpi.readRegister(tpm::kRegDidVid0, d, sizeof(d));
+  const bool answeredInReset = dst == tpm::Status::Ok && d[0] == 0xD1 && d[1] == 0x15 &&
+                               d[2] == 0x1B && d[3] == 0x00;
+  Serial.printf("    status=%s data=%02X %02X %02X %02X -> %s\n", tpm::statusToString(dst), d[0],
+                d[1], d[2], d[3],
+                answeredInReset ? "TPM ANSWERED (RST# not reaching the chip)"
+                                : "no valid answer (TPM held in reset)");
+  tpmSpi.setResetAsserted(false);
+  delay(100);
+  const int padHigh = gpio_get_level(static_cast<gpio_num_t>(board::kPinRst));
+  Serial.printf("    GPIO%d pad read-back: driven low -> %d, driven high -> %d (%s)\n",
+                board::kPinRst, padLow, padHigh,
+                padLow == 0 && padHigh == 1 ? "ESP32 side toggles correctly"
+                                            : "ESP32 pad NOT toggling: shorted or misconfigured");
+
+  tis.readAccess(&acc);
+  const bool localityDropped = (acc & kActive) == 0;
+  Serial.printf("[5] after RST#:  TPM_ACCESS_0=0x%02X (activeLocality=%u) -> %s\n", acc,
+                (acc & kActive) ? 1 : 0, localityDropped ? "dropped (reset seen)" : "STILL HELD");
+
+  st = tis.requestLocality0();
+  r = tpm2dev.startup(tpm2::kSuClear);
+  const bool startupFresh = r.ok();
+  Serial.print("[6] Startup after RST# (expect TPM_RC_SUCCESS): ");
+  printResult("", r);
+  tpmStarted = st == tpm::Status::Ok &&
+               r.status == tpm::Status::Ok && (r.ok() || r.rc == tpm2::kRcInitialize);
+
+  Serial.print("  verdict: ");
+  if (localityDropped && startupFresh && !answeredInReset) {
+    Serial.println("RST# resets the TPM correctly.");
+  } else if (!localityDropped && !startupFresh && answeredInReset) {
+    Serial.println("RST# has NO effect on the TPM.");
+    Serial.println("           Check that GPIO4 actually reaches the SLB9670 RST# pin (not just");
+    Serial.println("           the connector hole): measure at the chip side during 'w'.");
   } else {
-    Serial.println("Mixed result: MISO is driven sometimes -> suspect a loose contact or");
-    Serial.println("             signal integrity (shorten wires, common GND, try 1 MHz).");
+    Serial.println("inconsistent (one indicator changed, the other did not); please share the log.");
   }
 }
 
-// Drives each output line high for a few seconds while the others stay low so
-// that each TPM connector pin can be checked with a multimeter against GND.
-void runWiringTest() {
-  struct Line {
-    int8_t pin;
-    const char* name;
-    const char* tpmHole;
-  };
-  const Line lines[] = {
-      {kPinCs,   "CS#",  "lower row, col 2"},
-      {kPinSck,  "SCLK", "lower row, col 5"},
-      {kPinMosi, "MOSI", "lower row, col 6"},
-      {kPinRst,  "RST#", "upper row, col 3"},
-  };
-  constexpr uint32_t kHoldMs = 5000;
-
+void printBootInfo() {
   Serial.println();
-  Serial.println("=== Wiring test ===");
-  Serial.println("Measure each TPM connector pin against GND with a multimeter.");
-  Serial.println("Only the announced pin should read ~3.3 V; the other three ~0 V.");
-
-  tpmSpi.end();
-  for (const Line& l : lines) {
-    pinMode(l.pin, OUTPUT);
-    digitalWrite(l.pin, LOW);
+  Serial.printf("=== Boot info (uptime %lu ms) ===\n", static_cast<unsigned long>(millis()));
+  if (!bootStartup.valid) {
+    Serial.println("  boot-time TPM2_Startup was not sent (failed before step [2]).");
+    return;
   }
+  Serial.printf("  boot-time TPM2_Startup at %lu ms after boot\n",
+                static_cast<unsigned long>(bootStartup.atMs));
+  Serial.print("  rsp : ");
+  printHex(bootStartup.rsp, bootStartup.rspLen);
+  Serial.println();
+  printResult("Startup", bootStartup.result);
+}
 
-  for (const Line& l : lines) {
-    Serial.printf("  GPIO%-2d %-4s (TPM %s): HIGH for %lu s\n", l.pin, l.name, l.tpmHole,
-                  static_cast<unsigned long>(kHoldMs / 1000));
-    digitalWrite(l.pin, HIGH);
-    delay(kHoldMs);
-    digitalWrite(l.pin, LOW);
+// Toggles RST# between held-low and released so the signal can be traced to the
+// chip with a multimeter at leisure.
+void toggleResetHold() {
+  static bool held = false;
+  held = !held;
+  tpmSpi.setResetAsserted(held);
+  if (held) {
+    Serial.println("RST# (GPIO4) is now held LOW. Measure the SLB9670 RST# pin: it should read ~0 V.");
+    Serial.println("Send 'h' again to release it.");
+  } else {
+    delay(100);
+    Serial.println("RST# released (HIGH). Send 'r' to re-run phase 3.");
   }
+}
 
-  Serial.println("  MISO (GPIO19, TPM upper row col 6) cannot be driven from here:");
-  Serial.println("  check it with a continuity test with the power OFF.");
-  Serial.println("  Done. Restoring SPI and resetting the TPM.");
-
-  tpmSpi.begin(tpmSpi.clock());  // CS# high, RST# high, SPI pins re-attached
-  tpmSpi.hardwareReset(10, 100);
+void cycleClock() {
+  clockIndex = (clockIndex + 1) % kNumClocks;
+  tpmSpi.setClock(kClocks[clockIndex]);
+  Serial.printf("SPI clock = %lu Hz (send 'r' to run phase 3 at this clock)\n",
+                static_cast<unsigned long>(kClocks[clockIndex]));
+  if (kClocks[clockIndex] > 4000000) {
+    Serial.println("  note: > 4 MHz is untested with jumper wires; errors here may be wiring.");
+  }
 }
 
 }  // namespace
@@ -285,16 +380,24 @@ void setup() {
   Serial.begin(115200);
   delay(500);  // give the USB-serial monitor time to attach
 
-  tpmSpi.begin(kTestClocks[0]);
-  runPhase2();
+  tpmSpi.begin(kClocks[clockIndex]);
+  runPhase3();
 }
 
 void loop() {
   if (Serial.available()) {
-    const int c = Serial.read();
-    if (c == 'r' || c == 'R') runPhase2();
-    if (c == 'd' || c == 'D') runMisoPullTest();
-    if (c == 'w' || c == 'W') runWiringTest();
+    switch (Serial.read()) {
+      case 'r': case 'R': runPhase3(); break;
+      case 'g': case 'G': getRandomOnDemand(); break;
+      case 'c': case 'C': cycleClock(); break;
+      case 'x': case 'X': runResetTest(); break;
+      case 'i': case 'I': printBootInfo(); break;
+      case 'h': case 'H': toggleResetHold(); break;
+      case '2': phase2::run(tpmSpi); tpmStarted = false; break;
+      case 'd': case 'D': phase2::runMisoPullTest(tpmSpi); tpmStarted = false; break;
+      case 'w': case 'W': phase2::runWiringTest(tpmSpi); tpmStarted = false; break;
+      default: break;
+    }
   }
   delay(10);
 }

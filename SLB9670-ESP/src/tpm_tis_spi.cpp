@@ -7,6 +7,11 @@ const char* statusToString(Status s) {
     case Status::Ok:               return "OK";
     case Status::InvalidArgument:  return "InvalidArgument";
     case Status::WaitStateTimeout: return "WaitStateTimeout";
+    case Status::Timeout:          return "Timeout";
+    case Status::LocalityDenied:   return "LocalityDenied";
+    case Status::StateError:       return "StateError";
+    case Status::BufferTooSmall:   return "BufferTooSmall";
+    case Status::BadResponse:      return "BadResponse";
   }
   return "Unknown";
 }
@@ -94,6 +99,14 @@ Status TisSpi::transfer(bool isRead, uint32_t addr, uint8_t* rx, const uint8_t* 
   // Raising CS# ends (or, on timeout, aborts) the frame.
   digitalWrite(pinCs_, HIGH);
   spi_.endTransaction();
+
+  ++stats_.transfers;
+  if (lastWaitStates_ > 0) {
+    ++stats_.withWait;
+    stats_.totalWaitBytes += lastWaitStates_;
+    if (lastWaitStates_ > stats_.maxWait) stats_.maxWait = lastWaitStates_;
+  }
+  if (status == Status::WaitStateTimeout) ++stats_.timeouts;
 
   return status;
 }

@@ -43,6 +43,7 @@ TPMモジュールのコネクタ穴を正面から見て、**「下段の一番
 | `GPIO 4` | `RST#`（Active Low） | 上段 3列目 | オレンジ |
 
 * ※`PIRQ#` はポーリング方式を想定し未接続。
+* ⚠ **RST# は現状 TPM チップに届いていない（調査中）**: フェーズ3で判明。GPIO 4 は正しく Low/High を出力している（パッド読み返しで確認）が、RST# Low 保持中も TPM が DID_VID に応答し、Locality・Startup 状態も保持されたまま。TPM の状態は電源投入時にしかリセットされない。詳細はフェーズ3の結果を参照。
 
 ---
 
@@ -81,7 +82,7 @@ TISレジスタ 0xD40F00（TPM_DID_VID）を読み出し、Infineonのベンダ�
   → フェーズ3で TPM_STS / FIFO アクセス時の Wait State 回数を記録して検証する。
 - 診断用シリアルコマンド: 'r' 再テスト / 'd' MISOプルテスト / 'w' 配線テスト（テスターで各ピン電圧確認）
 
-[ ] フェーズ3: TPM初期化と乱数取得の実装（ESP32側） ← ★次はここから着手
+[x] フェーズ3: TPM初期化と乱数取得の実装（ESP32側）（完了・課題2件あり）
 
 （フェーズ2から持ち越し）Wait State 解除パスの実機検証。
 
@@ -93,7 +94,31 @@ TPM2_GetRandom の送信とレスポンス回収（1回の上限が32〜48バイ
 
 注意点: TPM 2.0コマンド／レスポンスはビッグエンディアンだが、一部TISレジスタ（DID_VID 等）はリトルエンディアンで返る。
 
-[ ] フェーズ4: UART通信プロトコルとPC側ツールの作成
+結果:
+- 実装（SLB9670-ESP/src/）:
+  - tpm_tis.{h,cpp}: Locality 0 取得、FIFO 経由のコマンド送受信（commandReady → burstCount 単位で書き込み・Expect 確認 → tpmGo → dataAvail 待ち → ヘッダ10バイト読み → 残り読み → commandReady）。TCG PTP / Linux tpm_tis_core 準拠
+  - tpm2.{h,cpp}: TPM2_Startup / TPM2_GetRandom。TPM_RC_RETRY / YIELDED / TESTING は自動リトライ
+  - phase2_diag.{h,cpp}: フェーズ2の診断を main から分離
+- Locality 0: TPM_ACCESS_0 0x81 → 0xA1（activeLocality=1）。TPM_STS_0 = 0x40（commandReady）
+- TPM2_Startup(SU_CLEAR): 電源投入直後 `80 01 00 00 00 0A 00 00 00 00`（TPM_RC_SUCCESS）。
+  以降は TPM_RC_INITIALIZE（0x100、Startup 済み）を正常扱いとして続行する
+- TPM2_GetRandom: 1回の上限は **32バイト**（SHA-256 ダイジェスト長）。256バイトは8回で取得
+- 1 / 4 / 10 / 20 MHz すべて PASS。簡易チェック（張り付きなし、256バイト中の異なる値 158〜170 / 期待値 約162）OK
+- スループット: 1MHz 9.0 KB/s、4MHz 11.9 KB/s、10MHz 13.2 KB/s、20MHz 13.4 KB/s
+  （クロックより STS ポーリング等のオーバーヘッドが支配的。UART 115200bps ≒ 11.5 KB/s と同程度）
+- 診断用シリアルコマンド: 'r' フェーズ3再実行 / 'g' 乱数32バイト / 'c' クロック切替 / 'x' RST# 有効性テスト /
+  'i' 起動時 Startup 結果表示 / 'h' RST# Low 保持の切替 / '2' 'd' 'w' フェーズ2診断
+
+課題:
+- **RST# がチップに届いていない（ハード側、調査中）**: 'x' テストで、RST# Low 保持中も TPM が DID_VID に応答、
+  リセット前後で activeLocality・Startup 状態が変わらないことを確認。GPIO 4 のパッド読み返しは Low=0 / High=1 で ESP32 側は正常。
+  → GPIO 4 から SLB9670 の RST# ピンまでの経路（ジャンパ線・コネクタ穴・基板パターン）を確認する。
+  当面は TPM_RC_INITIALIZE を許容しているため乱数取得には支障なし（TPM の状態リセットは電源再投入のみ）。
+- **Wait State は実機で一度も発生せず**: 1〜20MHz の合計約1.5万フレームで TPM が Wait State を挿入しなかった。
+  解除パスは実機未検証のまま（処理は Linux tpm_tis_spi と同等。万一発生して解除されない場合も 50 バイトでタイムアウトする）。
+  モックによるプログラム単体の検証は行わない方針。
+
+[ ] フェーズ4: UART通信プロトコルとPC側ツールの作成 ← ★次はここから着手
 
 オンデマンド型（PCからの要求バイト数に応じて返却）またはストリーミング型の設計。
 

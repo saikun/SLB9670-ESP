@@ -24,11 +24,25 @@ constexpr uint16_t kDidSlb9670  = 0x001B;
 
 enum class Status : uint8_t {
   Ok,
-  InvalidArgument,   // len == 0 or len > kMaxTransfer
-  WaitStateTimeout,  // TPM never released the wait state
+  InvalidArgument,   // bad length / buffer
+  WaitStateTimeout,  // SPI: TPM never released the wait state
+  Timeout,           // TIS: status bit / burst count did not show up in time
+  LocalityDenied,    // TIS: locality 0 could not be acquired
+  StateError,        // TIS: unexpected Expect / dataAvail state
+  BufferTooSmall,    // TIS: response larger than the caller's buffer
+  BadResponse,       // TIS / TPM2: malformed response
 };
 
 const char* statusToString(Status s);
+
+// Cumulative wait-state statistics over all SPI frames since the last reset.
+struct WaitStateStats {
+  uint32_t transfers = 0;      // SPI frames issued
+  uint32_t withWait = 0;       // frames in which the TPM inserted >= 1 wait state
+  uint32_t totalWaitBytes = 0; // sum of wait-state bytes clocked
+  uint16_t maxWait = 0;        // longest wait observed in one frame
+  uint32_t timeouts = 0;       // frames aborted by WaitStateTimeout
+};
 
 class TisSpi {
  public:
@@ -47,6 +61,8 @@ class TisSpi {
 
   // Drives RST# low for assertMs, releases it and waits settleMs.
   void hardwareReset(uint32_t assertMs = 10, uint32_t settleMs = 100);
+  // Drives RST# directly (true = low / asserted). For diagnostics.
+  void setResetAsserted(bool asserted) { digitalWrite(pinRst_, asserted ? LOW : HIGH); }
 
   Status readRegister(uint32_t addr, uint8_t* buf, size_t len);
   Status writeRegister(uint32_t addr, const uint8_t* buf, size_t len);
@@ -56,6 +72,9 @@ class TisSpi {
   // MISO bytes clocked in while the 4-byte header was sent.
   const uint8_t* lastHeaderMiso() const { return lastHeaderMiso_; }
 
+  const WaitStateStats& waitStats() const { return stats_; }
+  void resetWaitStats() { stats_ = WaitStateStats(); }
+
  private:
   Status transfer(bool isRead, uint32_t addr, uint8_t* rx, const uint8_t* tx, size_t len);
 
@@ -64,6 +83,7 @@ class TisSpi {
   uint32_t clockHz_ = 1000000;
   uint16_t lastWaitStates_ = 0;
   uint8_t lastHeaderMiso_[4] = {0, 0, 0, 0};
+  WaitStateStats stats_;
 };
 
 }  // namespace tpm
