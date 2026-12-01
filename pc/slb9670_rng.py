@@ -111,6 +111,10 @@ class DeviceInfo:
 class Slb9670Rng:
     def __init__(self, port: str, baud: int = 921600, retries: int = 3):
         self.retries = retries
+        # Link statistics (for long-running stability checks).
+        self.requests = 0        # successful transactions
+        self.retry_count = 0     # resends caused by framing / CRC problems
+        self.max_latency_s = 0.0 # slowest successful transaction
         self.ser = serial.Serial()
         self.ser.port = port
         self.ser.baudrate = baud
@@ -139,13 +143,13 @@ class Slb9670Rng:
     def _read_exact(self, n: int, deadline: float) -> bytes:
         buf = bytearray()
         while len(buf) < n:
-            if time.monotonic() > deadline:
+            if time.perf_counter() > deadline:
                 raise BridgeError(f"timeout: got {len(buf)} of {n} bytes")
             buf += self.ser.read(n - len(buf))
         return bytes(buf)
 
     def _receive(self, cmd: int, timeout_s: float) -> tuple[bytes, int, int]:
-        deadline = time.monotonic() + timeout_s
+        deadline = time.perf_counter() + timeout_s
         # Skip anything before the sync byte (e.g. boot text, stale output).
         while True:
             b = self._read_exact(1, deadline)
@@ -164,8 +168,12 @@ class Slb9670Rng:
 
     def _transact(self, cmd: int, payload: bytes = b"", timeout_s: float = 2.0) -> bytes:
         last_err: Exception | None = None
-        for _ in range(self.retries):
+        for attempt in range(self.retries):
+            if attempt:
+                self.retry_count += 1
+                print(f"\n[retry {attempt}] {last_err}", file=sys.stderr)
             self.ser.reset_input_buffer()
+            t0 = time.perf_counter()
             self._send(cmd, payload)
             try:
                 data, status, detail = self._receive(cmd, timeout_s)
@@ -178,6 +186,8 @@ class Slb9670Rng:
                 continue
             if status != 0x00:
                 raise DeviceError(cmd, status, detail)
+            self.requests += 1
+            self.max_latency_s = max(self.max_latency_s, time.perf_counter() - t0)
             return data
         raise BridgeError(f"giving up after {self.retries} attempts: {last_err}")
 
@@ -221,7 +231,7 @@ def cmd_get(rng: Slb9670Rng, args) -> int:
     remaining = args.count
     out = open(args.output, "wb") if args.output else None
     done = 0
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     try:
         while remaining > 0:
             n = min(remaining, args.block)
@@ -237,7 +247,7 @@ def cmd_get(rng: Slb9670Rng, args) -> int:
             done += n
             remaining -= n
             if out and not args.quiet:
-                rate = done / max(time.monotonic() - t0, 1e-9)
+                rate = done / max(time.perf_counter() - t0, 1e-9)
                 print(f"\r{done}/{args.count} bytes ({rate / 1024:.1f} KiB/s)",
                       end="", file=sys.stderr, flush=True)
     finally:
@@ -245,14 +255,19 @@ def cmd_get(rng: Slb9670Rng, args) -> int:
             out.close()
             if not args.quiet:
                 print(file=sys.stderr)
+        if not args.quiet and (out or args.hex):
+            dt = time.perf_counter() - t0
+            print(f"{done} bytes in {dt:.1f} s ({done / max(dt, 1e-9):,.0f} bytes/s), "
+                  f"requests={rng.requests} retries={rng.retry_count} "
+                  f"max latency={rng.max_latency_s * 1000:.0f} ms", file=sys.stderr)
     return 0
 
 
 def cmd_bench(rng: Slb9670Rng, args) -> int:
     rng.get_random(64)  # warm-up
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     data = rng.get_random(args.bytes)
-    dt = time.monotonic() - t0
+    dt = time.perf_counter() - t0
     print(f"{len(data)} bytes in {dt:.3f} s -> {len(data) / dt:,.0f} bytes/s "
           f"({len(data) * 8 / dt / 1000:.1f} kbit/s)")
     return 0
