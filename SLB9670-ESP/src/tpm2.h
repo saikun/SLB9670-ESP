@@ -30,6 +30,12 @@ struct Result {
   bool ok() const { return status == tpm::Status::Ok && rc == kRcSuccess; }
 };
 
+// TPM2_Startup outcome that leaves the TPM usable: SUCCESS, or INITIALIZE
+// ("already started", e.g. after an ESP32-only reboot since RST# is not effective).
+inline bool startupUsable(const Result& r) {
+  return r.status == tpm::Status::Ok && (r.rc == kRcSuccess || r.rc == kRcInitialize);
+}
+
 class Tpm2 {
  public:
   // Upper bound asked per TPM2_GetRandom call. The TPM returns at most the size of

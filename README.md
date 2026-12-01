@@ -57,7 +57,7 @@ TPMモジュールのコネクタ穴を正面から見て、**「下段の一番
   platform = espressif32
   board = esp32dev
   framework = arduino
-  monitor_speed = 115200
+  monitor_speed = 921600   ; フェーズ4で 115200 から引き上げ（ファームの UART も 921600bps）
 
 
 ```
@@ -124,7 +124,7 @@ TPM2_GetRandom の送信とレスポンス回収（1回の上限が32〜48バイ
   解除パスは実機未検証のまま（処理は Linux tpm_tis_spi と同等。万一発生して解除されない場合も 50 バイトでタイムアウトする）。
   モックによるプログラム単体の検証は行わない方針。
 
-[ ] フェーズ4: UART通信プロトコルとPC側ツールの作成 ← ★次はここから着手
+[x] フェーズ4: UART通信プロトコルとPC側ツールの作成（完了）
 
 オンデマンド型（PCからの要求バイト数に応じて返却）またはストリーミング型の設計。
 
@@ -132,7 +132,66 @@ TPM2_GetRandom の送信とレスポンス回収（1回の上限が32〜48バイ
 
 PC側受信ツール（Python pyserial や Go 等）の作成。
 
-[ ] フェーズ5: 動作確認と乱数品質・性能の検証
+結果:
+- 方式: **オンデマンド型**を採用。取得速度の上限は TPM 側（約 12〜13 KB/s）なので、ストリーミング型にしても速くならず、
+  オンデマンド型の方が取得量の管理・エラー時の再送が単純になるため。
+- UART: **921600bps**（115200bps ≒ 11.5 KB/s では TPM より遅くなるため引き上げ）
+- 起動時の動作: RST# パルス → Locality 0 取得 → TPM2_Startup のみ行い、要求待ちになる（フェーズ3の全テストは 'r' で実行）。
+  起動時に 1 行の状態表示（テキスト）を出す。
+- 実装: SLB9670-ESP/src/bridge.{h,cpp}（フレーム処理）、pc/slb9670_rng.py（PC側ツール、Python 3 + pyserial）
+
+UART プロトコル（v1。数値はすべてリトルエンディアン、CRC は CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF）:
+
+| 方向 | フレーム | CRC 対象 |
+| :--- | :--- | :--- |
+| 要求（PC → ESP32） | `A5` \| CMD(1) \| LEN(2) \| PAYLOAD(LEN) \| CRC16(2) | CMD〜PAYLOAD |
+| 応答（ESP32 → PC） | `5A` \| CMD(1) \| LEN(2) \| PAYLOAD(LEN) \| STATUS(1) \| DETAIL(4) \| CRC16(2) | CMD〜DETAIL |
+
+- STATUS / DETAIL を末尾に置くことで、乱数を TPM から 32 バイト取得するごとに送信できる（TPM の処理時間と UART 送信時間が重なる）。
+  途中で失敗した場合は残りを 0 で埋めて長さを合わせ、STATUS でエラーを返す（PC 側はデータを破棄する）。
+- `A5` 以外の 1 バイトはテキスト診断コマンド（'r' 'g' 'c' 'x' 'i' 'h' '2' 'd' 'w'）として扱う。
+  壊れたフレームを受けた場合は、残りのバイトをコマンドと誤認しないよう、入力が 50ms 途切れるまで読み捨てる。
+
+| CMD | 名前 | 要求 PAYLOAD | 応答 PAYLOAD |
+| :--- | :--- | :--- | :--- |
+| `0x01` | INFO | なし | 21 バイト: u8 プロトコル版 \| u16 VID \| u16 DID \| u8 RID \| u32 SPIクロック[Hz] \| u32 起動時 Startup の rc（未実行は 0xFFFFFFFF）\| u8 TPM準備完了 \| u16 1要求あたり最大バイト数 \| u32 UARTボーレート |
+| `0x02` | GET_RANDOM | u16 バイト数（1〜4096） | 乱数（指定バイト数） |
+| `0x03` | REINIT | なし | なし（Locality 0 再取得 + TPM2_Startup。DETAIL = TPM の rc） |
+
+| STATUS | 意味 | DETAIL |
+| :--- | :--- | :--- |
+| `0x00` | OK | 0（REINIT は TPM の rc） |
+| `0x01` | BAD_CRC（要求の CRC 不一致） | ESP32 側で計算した CRC |
+| `0x02` | BAD_LENGTH | 受け取った長さ |
+| `0x03` | UNKNOWN_COMMAND | CMD |
+| `0x04` | TRANSPORT_ERROR（SPI / TIS 層の失敗） | tpm::Status の値 |
+| `0x05` | TPM_ERROR（TPM がエラーの rc を返した） | TPM の rc |
+| `0x06` | FRAME_TIMEOUT（要求フレームが途中で途切れた） | 0 |
+
+- GET_RANDOM で TPM が失敗した場合、ESP32 は Locality 再取得 + Startup を 1 回行ってから再試行する。
+- PC 側ツールは、CRC 不一致・タイムアウト・BAD_CRC・FRAME_TIMEOUT の場合に最大 3 回まで再送する。
+  ポートを開くときに DTR/RTS を操作しないため、ESP32 はリセットされない（自動リセット回路を動かさない）。
+
+PC 側ツールの使い方（`pip install -r pc/requirements.txt`）:
+```
+python pc/slb9670_rng.py --port COM16 info                       # デバイス / TPM 情報
+python pc/slb9670_rng.py --port COM16 get 64 --hex               # 16進ダンプ表示
+python pc/slb9670_rng.py --port COM16 get 1048576 -o random.bin  # ファイルに保存（進捗表示あり）
+python pc/slb9670_rng.py --port COM16 get 4096 > random.bin      # 標準出力にバイナリ出力
+python pc/slb9670_rng.py --port COM16 bench --bytes 65536        # スループット計測
+python pc/slb9670_rng.py --port COM16 reinit                     # Locality 再取得 + Startup
+```
+
+実機での確認結果（SPI 4MHz / UART 921600bps）:
+- info: VID 0x15D1 / DID 0x001B / RID 0x10、TPM準備完了 = yes
+- スループット: **12.8 KB/s**（64KB の bench）。フェーズ3で測った TPM 単体の速さ（約 12.7 KB/s）とほぼ同じで、UART がボトルネックになっていない
+- 256KB をファイルに取得: 256 種類の値がすべて出現、各値の出現回数 931〜1110（期待値 1024）、エントロピー 7.9993 bit/byte（詳しい評価はフェーズ5）
+- 異常系 11 項目すべて PASS: CRC 不一致、未定義コマンド、範囲外の長さ（0 / 4097 / payload 1 バイト）、途中で途切れたフレームとその後の復帰、
+  先頭のゴミバイト、テキストコマンド（'i'）との併用、端数サイズ（1 / 31 / 32 / 33 / 63 / 64 / 65 / 4095 / 4096 バイト）
+- テキストのフェーズ3テスト（'r'）も 921600bps で PASS（RST# の警告あり。既知の課題）
+- 未確認: GET_RANDOM の途中で TPM が失敗したときの処理（0 埋め + エラー返却 + 再初期化）は、実機で失敗を起こせないため未確認
+
+[ ] フェーズ5: 動作確認と乱数品質・性能の検証 ← ★次はここから着手
 
 0x00 / 0xFF 張り付きや固定パターンのループがないか確認。
 

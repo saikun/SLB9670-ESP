@@ -1,17 +1,23 @@
-// Phase 3: TPM initialisation and random number retrieval on ESP32-DevKitC V4 + SLB9670.
+// SLB9670 (TPM 2.0) hardware RNG bridge on ESP32-DevKitC V4.
 //
+// At boot the TPM is initialised (locality 0 + TPM2_Startup) and the ESP32 then
+// serves random numbers to the PC over UART (921600 bps) using the binary frame
+// protocol in bridge.h (phase 4). Frames start with 0xA5; any other byte is a
+// text diagnostic command:
+//
+// Phase 3 test (text output):
 //   1. RST# hardware reset, DID_VID sanity check
 //   2. Acquire locality 0 (TPM_ACCESS_0)
 //   3. TPM2_Startup(TPM_SU_CLEAR)
 //   4. TPM2_GetRandom (single call trace, looped 256-byte read, throughput)
 //   The SPI wait-state statistics are printed per step to verify the wait-state path.
 //
-// Serial commands (115200 bps):
-//   'r' = reset the TPM and run phase 3 (also runs at boot)
+// Text diagnostic commands:
+//   'r' = reset the TPM and run phase 3
 //   'g' = TPM2_GetRandom 32 bytes and print them
 //   'c' = cycle the SPI clock (1 / 4 / 10 / 20 MHz); send 'r' afterwards
 //   'x' = RST# effectiveness test (does the RST# pulse really reset the TPM?)
-//   'i' = show the result of the boot-time TPM2_Startup
+//   'i' = show the boot-time TPM2_Startup result and bridge frame counters
 //   'h' = hold RST# low / release it (to trace the signal with a multimeter)
 //   '2' = phase 2 test, 'd' = MISO pull test, 'w' = wiring test (these reset the TPM)
 #include <Arduino.h>
@@ -19,6 +25,7 @@
 #include <driver/gpio.h>
 
 #include "board_config.h"
+#include "bridge.h"
 #include "phase2_diag.h"
 #include "serial_util.h"
 #include "tpm2.h"
@@ -27,7 +34,9 @@
 
 namespace {
 
-constexpr uint32_t kClocks[] = {1000000, 4000000, 10000000, 20000000};
+constexpr uint32_t kUartBaud = 921600;
+
+constexpr uint32_t kClocks[] ={1000000, 4000000, 10000000, 20000000};
 constexpr size_t kNumClocks = sizeof(kClocks) / sizeof(kClocks[0]);
 size_t clockIndex = 1;  // 4 MHz: verified in phase 2
 
@@ -54,6 +63,36 @@ struct BootStartupRecord {
   size_t rspLen = 0;
   uint32_t atMs = 0;
 } bootStartup;
+
+void recordBootStartup(const tpm2::Result& r) {
+  if (bootStartup.valid) return;
+  bootStartup.valid = true;
+  bootStartup.result = r;
+  bootStartup.rspLen = min(tpm2dev.lastResponseLen(), sizeof(bootStartup.rsp));
+  memcpy(bootStartup.rsp, tpm2dev.lastResponse(), bootStartup.rspLen);
+  bootStartup.atMs = millis();
+}
+
+// Locality 0 + TPM2_Startup without trace output (used at boot and by the bridge).
+tpm2::Result initTpm() {
+  tpm2::Result r;
+  r.status = tis.requestLocality0();
+  if (r.status == tpm::Status::Ok) {
+    r = tpm2dev.startup(tpm2::kSuClear);
+    recordBootStartup(r);
+  }
+  tpmStarted = tpm2::startupUsable(r);
+  return r;
+}
+
+const bridge::Hooks kBridgeHooks = {
+    []() { return tpmStarted; },
+    []() { return initTpm(); },
+    []() { return bootStartup.valid && bootStartup.result.status == tpm::Status::Ok
+                      ? bootStartup.result.rc
+                      : bridge::kNoBootStartup; },
+};
+bridge::Bridge rngBridge(Serial, tpmSpi, tpm2dev, kBridgeHooks, kUartBaud);
 
 void accumulate(tpm::WaitStateStats& total, const tpm::WaitStateStats& s) {
   total.transfers += s.transfers;
@@ -171,13 +210,7 @@ bool runPhase3() {
   // 2. TPM2_Startup(TPM_SU_CLEAR)
   Serial.println("[2] TPM2_Startup(TPM_SU_CLEAR)");
   tpm2::Result r = tpm2dev.startup(tpm2::kSuClear);
-  if (!bootStartup.valid) {
-    bootStartup.valid = true;
-    bootStartup.result = r;
-    bootStartup.rspLen = min(tpm2dev.lastResponseLen(), sizeof(bootStartup.rsp));
-    memcpy(bootStartup.rsp, tpm2dev.lastResponse(), bootStartup.rspLen);
-    bootStartup.atMs = millis();
-  }
+  recordBootStartup(r);
   printLastExchange();
   printResult("Startup", r);
   Serial.printf("  execution time: %lu ms\n", static_cast<unsigned long>(tis.lastExecMs()));
@@ -337,6 +370,9 @@ void runResetTest() {
 void printBootInfo() {
   Serial.println();
   Serial.printf("=== Boot info (uptime %lu ms) ===\n", static_cast<unsigned long>(millis()));
+  Serial.printf("  TPM ready: %s, bridge frames ok=%lu bad=%lu\n", tpmStarted ? "yes" : "no",
+                static_cast<unsigned long>(rngBridge.framesOk()),
+                static_cast<unsigned long>(rngBridge.framesBad()));
   if (!bootStartup.valid) {
     Serial.println("  boot-time TPM2_Startup was not sent (failed before step [2]).");
     return;
@@ -377,16 +413,29 @@ void cycleClock() {
 }  // namespace
 
 void setup() {
-  Serial.begin(115200);
-  delay(500);  // give the USB-serial monitor time to attach
+  Serial.begin(kUartBaud);
 
   tpmSpi.begin(kClocks[clockIndex]);
-  runPhase3();
+  tpmSpi.hardwareReset(10, 100);  // no effect while RST# is not wired (see README)
+  const tpm2::Result r = initTpm();
+
+  Serial.println();
+  Serial.printf("SLB9670 RNG bridge (protocol v%u, %lu bps, SPI %lu Hz)\n",
+                bridge::kProtocolVersion, static_cast<unsigned long>(kUartBaud),
+                static_cast<unsigned long>(tpmSpi.clock()));
+  Serial.print("TPM init: ");
+  printResult("", r);
+  Serial.println("Text commands: r g c x i h 2 d w (see main.cpp)");
 }
 
 void loop() {
   if (Serial.available()) {
-    switch (Serial.read()) {
+    const int c = Serial.read();
+    if (c == bridge::kSyncRequest) {
+      rngBridge.handleFrame();
+      return;
+    }
+    switch (c) {
       case 'r': case 'R': runPhase3(); break;
       case 'g': case 'G': getRandomOnDemand(); break;
       case 'c': case 'C': cycleClock(); break;
@@ -399,5 +448,5 @@ void loop() {
       default: break;
     }
   }
-  delay(10);
+  delay(1);
 }
